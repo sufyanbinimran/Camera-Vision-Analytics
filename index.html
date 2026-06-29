@@ -1,0 +1,677 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Camera Vision Analytics — How we cut the checkout queue</title>
+<style>
+  *{ margin:0; padding:0; box-sizing:border-box; }
+  :root{
+    --ink:#0f1320;
+    --body:#3a4255;
+    --surface:#eef2fb;
+    --line:#d7e0f2;
+    --b1:#2a78ea;
+    --b2:#1b50c9;
+    --accent:#2563eb;
+    --hud:#4cc2ff;
+    --red:#ff4d4f;
+    --green:#22c55e;
+    --muted:#9fb2d8;
+    --staff:#b3bccb;
+    --mono:ui-monospace,"SF Mono","Cascadia Code","Roboto Mono",Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  }
+  html{ scroll-behavior:smooth; }
+  body{ font-family:var(--sans); color:var(--ink); background:#0b1020; }
+
+  /* ---------------- scroll deck ---------------- */
+  .deck{ height:100dvh; overflow-y:auto; scroll-snap-type:y mandatory; scroll-behavior:smooth; }
+  .scene{ min-height:100dvh; scroll-snap-align:start; position:relative;
+          display:flex; flex-direction:column; justify-content:center; align-items:center;
+          padding:clamp(28px,6vw,80px) clamp(20px,5vw,72px); overflow:hidden; }
+  .scene.light{ background:var(--surface); color:var(--ink); }
+  .scene.dark{ color:#fff;
+    background:linear-gradient(150deg,var(--b1) 0%,#2061db 46%,var(--b2) 100%); }
+
+  /* bookend ambient scanline */
+  .dark::after{ content:""; position:absolute; inset:0; pointer-events:none; opacity:.5;
+    background:repeating-linear-gradient(0deg,transparent 0 3px,rgba(255,255,255,.025) 3px 4px); }
+
+  /* ---------------- type ---------------- */
+  .eyebrow{ font-family:var(--mono); font-size:clamp(12px,1.5vw,15px); letter-spacing:.22em;
+            text-transform:uppercase; opacity:.7; margin-bottom:18px; }
+  .light .eyebrow{ color:var(--accent); }
+  .dark .eyebrow{ color:#bfe0ff; }
+  .stage{ width:min(88vw,780px); margin:6px 0 26px; }
+  .stage svg{ width:100%; height:auto; display:block; overflow:visible; }
+  .cap{ max-width:680px; text-align:center; }
+  .cap h2{ font-size:clamp(26px,4.6vw,46px); font-weight:800; line-height:1.08;
+           letter-spacing:-.02em; margin-bottom:14px; }
+  .cap p{ font-size:clamp(16px,2.2vw,21px); line-height:1.5; color:var(--body); }
+  .dark .cap p{ color:rgba(255,255,255,.86); }
+  .cap .num{ font-weight:800; }
+  .light .cap .num{ color:var(--accent); }
+  .dark .cap .num{ color:#aef0c4; }
+
+  /* wordmark + progress rail + hint */
+  .wordmark{ position:fixed; top:20px; left:22px; z-index:40; font-family:var(--mono);
+             font-size:12px; letter-spacing:.18em; text-transform:uppercase; color:#fff;
+             mix-blend-mode:difference; display:flex; gap:8px; align-items:center; }
+  .wordmark .rec{ width:8px; height:8px; border-radius:50%; background:var(--red);
+                  animation:blink 1.4s steps(1) infinite; }
+  .rail{ position:fixed; right:18px; top:50%; transform:translateY(-50%); z-index:40;
+         display:flex; flex-direction:column; gap:11px; }
+  .rail button{ width:26px; height:14px; border:0; background:transparent; cursor:pointer;
+                display:flex; align-items:center; justify-content:flex-end; }
+  .rail button i{ display:block; width:14px; height:2px; border-radius:2px;
+                  background:#9fb2d8; transition:width .25s,background .25s; }
+  .rail button[aria-current="true"] i{ width:24px; background:var(--accent); }
+  .hint{ position:absolute; bottom:26px; left:50%; transform:translateX(-50%);
+         font-family:var(--mono); font-size:12px; letter-spacing:.16em; text-transform:uppercase;
+         color:#dcebff; display:flex; flex-direction:column; align-items:center; gap:6px;
+         opacity:.9; animation:bob 1.8s ease-in-out infinite; }
+  .hint span:last-child{ font-size:16px; }
+
+  /* ---------------- HUD primitives ---------------- */
+  .tag{ font-family:var(--mono); }
+  .stage text{ font-family:var(--mono); }
+
+  /* ---------------- animation gating ----------------
+     base state = FINAL (visible). animations fill 'both' + paused,
+     so the from-frame shows until the scene enters view. */
+  .anim{ animation-duration:.7s; animation-timing-function:cubic-bezier(.2,.7,.2,1);
+         animation-fill-mode:both; animation-play-state:paused; }
+  .scene.in .anim{ animation-play-state:running; }
+
+  .a-fade{ animation-name:fade; }
+  .a-up{   animation-name:up; }
+  .a-pop{  animation-name:pop; }
+  .a-right{animation-name:right; }
+  .a-up-s{ animation-name:upSoft; }
+  .a-draw{ stroke-dasharray:1400; animation-name:draw; animation-duration:1.1s; }
+  .a-flash{animation-name:flash; animation-duration:.5s; }
+  .a-buzz{ animation-name:buzz; animation-duration:.6s; }
+
+  @keyframes fade{ from{opacity:0} }
+  @keyframes up{ from{opacity:0; transform:translateY(22px)} }
+  @keyframes upSoft{ from{opacity:0; transform:translateY(40px)} }
+  @keyframes pop{ from{opacity:0; transform:scale(.7)} }
+  @keyframes right{ from{opacity:0; transform:translateX(34px)} }
+  @keyframes draw{ from{stroke-dashoffset:1400} to{stroke-dashoffset:0} }
+  @keyframes flash{ 0%,100%{opacity:1} 45%{opacity:.25} }
+  @keyframes buzz{ 0%{transform:translate(0,40px);opacity:0}
+                   60%{transform:translate(0,0);opacity:1}
+                   72%{transform:translate(-5px,0)} 84%{transform:translate(5px,0)}
+                   100%{transform:translate(0,0)} }
+  @keyframes blink{ 0%,60%{opacity:1} 61%,100%{opacity:.15} }
+  @keyframes bob{ 0%,100%{transform:translate(-50%,0)} 50%{transform:translate(-50%,7px)} }
+  @keyframes dash{ to{stroke-dashoffset:-28} }    /* moving tripwire */
+  @keyframes spin{ to{transform:rotate(360deg)} }
+  @keyframes gaugeBlue{ from{stroke-dashoffset:100} to{stroke-dashoffset:40} }
+  @keyframes gaugeRed{ from{stroke-dashoffset:100} to{stroke-dashoffset:12} }
+  .g6{ animation-name:gaugeBlue; animation-duration:1.4s; }
+  .g7{ animation-name:gaugeRed; animation-duration:1.1s; }
+
+  /* svg pieces transform-origin helpers (so scale animates from center) */
+  .o-c{ transform-box:fill-box; transform-origin:center; }
+  .o-b{ transform-box:fill-box; transform-origin:bottom; }
+
+  @media (prefers-reduced-motion:reduce){
+    .deck{ scroll-behavior:auto; }
+    .anim{ animation:none !important; }
+    .rec,.hint,.spinner{ animation:none !important; }
+  }
+  @media (max-width:560px){
+    .rail{ display:none; }
+    .wordmark{ font-size:10px; top:14px; left:14px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="wordmark"><span class="rec"></span><span>Camera Vision Analytics</span></div>
+
+<nav class="rail" aria-label="Scene navigation">
+  <button data-go="1" aria-current="true"><i></i></button>
+  <button data-go="2"><i></i></button>
+  <button data-go="3"><i></i></button>
+  <button data-go="4"><i></i></button>
+  <button data-go="5"><i></i></button>
+  <button data-go="6"><i></i></button>
+  <button data-go="7"><i></i></button>
+  <button data-go="8"><i></i></button>
+</nav>
+
+<!-- shared symbols -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="person" viewBox="0 0 44 96">
+      <circle cx="22" cy="16" r="14" fill="currentColor"/>
+      <path d="M5 96 V62 a17 17 0 0 1 34 0 V96 Z" fill="currentColor"/>
+    </symbol>
+    <symbol id="cam" viewBox="0 0 64 40">
+      <rect x="16" y="2" width="22" height="5" rx="2.5" fill="currentColor"/>
+      <rect x="24" y="6" width="6" height="8" rx="2" fill="currentColor"/>
+      <rect x="8" y="12" width="40" height="20" rx="6" fill="currentColor"/>
+      <circle cx="48" cy="22" r="7" fill="currentColor"/>
+      <circle cx="48" cy="22" r="3" fill="#fff" opacity=".85"/>
+    </symbol>
+    <symbol id="face" viewBox="0 0 64 64">
+      <circle cx="32" cy="26" r="15" fill="currentColor"/>
+      <path d="M9 64 V58 a23 23 0 0 1 46 0 V64Z" fill="currentColor"/>
+    </symbol>
+  </defs>
+</svg>
+
+<main class="deck" id="deck">
+
+  <!-- ================= 01 PROBLEM ================= -->
+  <section class="scene dark in" data-scene="1">
+    <div class="eyebrow">01 / 08 — The problem</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 430" role="img" aria-label="A shopper sees a long checkout queue and walks out">
+        <!-- floor -->
+        <line x1="40" y1="356" x2="720" y2="356" stroke="rgba(255,255,255,.35)" stroke-width="2"/>
+        <!-- doorway -->
+        <g stroke="#fff" stroke-width="3" fill="none" opacity=".9">
+          <path d="M70 356 V96 H210 V356"/>
+          <line x1="140" y1="96" x2="140" y2="356" stroke-dasharray="6 10" opacity=".6"/>
+        </g>
+        <text x="80" y="86" fill="#cfe2ff" font-size="14" letter-spacing="2">ENTRANCE</text>
+
+        <!-- hero customer (turning to leave) -->
+        <g class="anim a-fade" style="color:#9fe0ff">
+          <use href="#face" width="60" height="60" transform="translate(150,250)"/>
+          <use href="#person" width="44" height="96" transform="translate(158,256) scale(1)"/>
+        </g>
+        <!-- glance line -->
+        <path class="anim a-fade" style="animation-delay:.2s" d="M250 268 H470" stroke="var(--hud)"
+              stroke-width="2" stroke-dasharray="4 8" fill="none" marker-end="url(#gh)"/>
+        <defs><marker id="gh" markerWidth="10" markerHeight="10" refX="6" refY="5" orient="auto">
+          <path d="M0 0 L8 5 L0 10 Z" fill="var(--hud)"/></marker></defs>
+
+        <!-- long queue snaking to till -->
+        <g style="color:#7f9bd6">
+          <use class="anim a-pop o-b" style="animation-delay:.35s" href="#person" width="38" height="84" transform="translate(470,272)"/>
+          <use class="anim a-pop o-b" style="animation-delay:.5s"  href="#person" width="38" height="84" transform="translate(516,272)"/>
+          <use class="anim a-pop o-b" style="animation-delay:.65s" href="#person" width="38" height="84" transform="translate(562,272)"/>
+          <use class="anim a-pop o-b" style="animation-delay:.8s"  href="#person" width="38" height="84" transform="translate(608,272)"/>
+          <use class="anim a-pop o-b" style="animation-delay:.95s" href="#person" width="38" height="84" transform="translate(654,272)"/>
+          <use class="anim a-pop o-b" style="animation-delay:1.1s" href="#person" width="38" height="84" transform="translate(700,272)"/>
+        </g>
+        <!-- till -->
+        <g class="anim a-fade">
+          <rect x="446" y="300" width="40" height="56" rx="6" fill="#dfeaff"/>
+          <rect x="452" y="288" width="28" height="16" rx="4" fill="#cfe0ff"/>
+        </g>
+        <!-- queue HUD tag -->
+        <g class="anim a-pop" style="animation-delay:1.25s">
+          <rect x="556" y="222" width="120" height="30" rx="8" fill="rgba(255,255,255,.12)" stroke="var(--hud)" stroke-width="1.4"/>
+          <text x="572" y="242" fill="var(--hud)" font-size="15">QUEUE +6</text>
+        </g>
+        <!-- exit U-turn arrow -->
+        <path class="anim a-fade" style="animation-delay:1.3s"
+              d="M150 386 C 120 386 95 386 95 360 V120" stroke="#ff8d8f" stroke-width="3"
+              fill="none" marker-end="url(#ex)"/>
+        <defs><marker id="ex" markerWidth="12" markerHeight="12" refX="6" refY="6" orient="auto">
+          <path d="M0 0 L10 6 L0 12 Z" fill="#ff8d8f"/></marker></defs>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>Half the store walks back out</h2>
+      <p>On peak days, about <span class="num count" data-from="0" data-to="47" data-suffix="%">0%</span>
+         of the people who walk in leave without buying — the checkout just <em>looks</em> too long.</p>
+    </div>
+    <div class="hint" aria-hidden="true"><span>Scroll</span><span>↓</span></div>
+  </section>
+
+  <!-- ================= 02 NO NEW HARDWARE ================= -->
+  <section class="scene light" data-scene="2">
+    <div class="eyebrow">02 / 08 — The unlock</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 420" role="img" aria-label="Existing store CCTV cameras power on">
+        <line x1="40" y1="346" x2="720" y2="346" stroke="var(--line)" stroke-width="3"/>
+        <!-- shelves -->
+        <g fill="#dfe7f6">
+          <rect x="120" y="250" width="150" height="96" rx="6"/>
+          <rect x="500" y="250" width="150" height="96" rx="6"/>
+          <rect x="312" y="276" width="136" height="70" rx="6"/>
+        </g>
+        <!-- ceiling line -->
+        <line x1="40" y1="60" x2="720" y2="60" stroke="var(--line)" stroke-width="3"/>
+        <!-- cameras + scan cones -->
+        <g>
+          <g class="anim a-pop o-c" style="animation-delay:.1s; color:#1f2a44">
+            <use href="#cam" width="64" height="40" transform="translate(118,60)"/>
+          </g>
+          <path class="anim a-fade" style="animation-delay:.4s" d="M150 96 L96 250 L236 250 Z"
+                fill="var(--hud)" opacity=".12"/>
+          <circle class="anim a-pop" style="animation-delay:.4s" cx="166" cy="84" r="4" fill="var(--green)"/>
+
+          <g class="anim a-pop o-c" style="animation-delay:.3s; color:#1f2a44">
+            <use href="#cam" width="64" height="40" transform="translate(360,60) scale(-1,1)"/>
+          </g>
+          <path class="anim a-fade" style="animation-delay:.7s" d="M380 96 L326 250 L466 250 Z"
+                fill="var(--hud)" opacity=".12"/>
+          <circle class="anim a-pop" style="animation-delay:.7s" cx="372" cy="84" r="4" fill="var(--green)"/>
+
+          <g class="anim a-pop o-c" style="animation-delay:.5s; color:#1f2a44">
+            <use href="#cam" width="64" height="40" transform="translate(596,60)"/>
+          </g>
+          <path class="anim a-fade" style="animation-delay:1s" d="M628 96 L574 250 L714 250 Z"
+                fill="var(--hud)" opacity=".12"/>
+          <circle class="anim a-pop" style="animation-delay:1s" cx="644" cy="84" r="4" fill="var(--green)"/>
+        </g>
+        <!-- badge -->
+        <g class="anim a-up" style="animation-delay:1.15s">
+          <rect x="262" y="150" width="236" height="58" rx="14" fill="#fff" stroke="var(--accent)" stroke-width="1.6"/>
+          <text x="286" y="182" fill="var(--accent)" font-size="17" font-weight="700">0 NEW CAMERAS</text>
+          <text x="286" y="200" fill="#7787a8" font-size="12.5">SOFTWARE&#160;ONLY&#160;·&#160;NEAR-ZERO&#160;CAPEX</text>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>We don't sell hardware</h2>
+      <p>Every store already runs high-quality CCTV. We add intelligence on top of the feeds they
+         already pay for — software only, so payback is fast.</p>
+    </div>
+  </section>
+
+  <!-- ================= 03 ENTRY ================= -->
+  <section class="scene light" data-scene="3">
+    <div class="eyebrow">03 / 08 — The entry</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 420" role="img" aria-label="A shopper crosses the door, is detected and given an ID">
+        <line x1="40" y1="356" x2="720" y2="356" stroke="var(--line)" stroke-width="3"/>
+        <!-- doorway -->
+        <path d="M120 356 V70 H300 V356" stroke="#c9d6ef" stroke-width="3" fill="none"/>
+        <!-- tripwire -->
+        <line class="trip" x1="210" y1="80" x2="210" y2="356" stroke="var(--hud)" stroke-width="3"
+              stroke-dasharray="10 8" style="animation:dash 1s linear infinite"/>
+        <text x="170" y="68" fill="#7787a8" font-size="13" letter-spacing="1.5">TRIPWIRE</text>
+
+        <!-- person crossing -->
+        <g style="color:#2563eb">
+          <use href="#person" width="48" height="104" transform="translate(238,252)"/>
+        </g>
+        <!-- detection brackets (snap on) -->
+        <g class="anim a-pop o-c" style="animation-delay:.45s" stroke="var(--hud)" stroke-width="3" fill="none" stroke-linecap="round">
+          <path d="M226 244 h-14 v18"/><path d="M300 244 h14 v18"/>
+          <path d="M226 372 h-14 v-18"/><path d="M300 372 h14 v-18"/>
+        </g>
+        <!-- enter tag -->
+        <g class="anim a-pop" style="animation-delay:.6s">
+          <rect x="150" y="300" width="84" height="26" rx="7" fill="#e7f6ec" stroke="var(--green)" stroke-width="1.3"/>
+          <text x="166" y="318" fill="#1c8a44" font-size="13">ENTER +1</text>
+        </g>
+        <!-- face crop line -->
+        <path class="anim a-fade" style="animation-delay:.7s" d="M286 250 L470 150"
+              stroke="#c9d6ef" stroke-width="1.6" stroke-dasharray="4 6"/>
+        <!-- ID card -->
+        <g class="anim a-up" style="animation-delay:.85s">
+          <rect x="470" y="118" width="232" height="150" rx="14" fill="#fff" stroke="var(--line)" stroke-width="1.6"/>
+          <rect x="470" y="118" width="232" height="36" rx="14" fill="var(--accent)"/>
+          <rect x="470" y="140" width="232" height="14" fill="var(--accent)"/>
+          <text x="488" y="142" fill="#fff" font-size="15" letter-spacing="1">VISITOR TICKET</text>
+          <g transform="translate(490,176)" style="color:#dbe6fb">
+            <use href="#face" width="52" height="52"/>
+          </g>
+          <text x="560" y="190" fill="#0f1320" font-size="17" font-weight="700">ID #4471</text>
+          <text x="560" y="216" fill="#46506a" font-size="14">AGE ~30 · M</text>
+          <text x="560" y="240" fill="#46506a" font-size="14">IN 18:42</text>
+          <text x="490" y="252" fill="#9aa6c2" font-size="11">TTL · auto-expires after visit</text>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>The moment they enter, we notice</h2>
+      <p>Cross the doorway and the system detects the person, reads a rough age band, and mints a
+         short-lived ID — no names, no stored profile.</p>
+    </div>
+  </section>
+
+  <!-- ================= 04 ZONES ================= -->
+  <section class="scene light" data-scene="4">
+    <div class="eyebrow">04 / 08 — The map</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 440" role="img" aria-label="Top-down store map split into entrance and lane zones">
+        <!-- store outline -->
+        <rect x="60" y="40" width="640" height="360" rx="16" fill="#e4ebf8" stroke="#cdd9f0" stroke-width="2"/>
+        <!-- door gap + tripwire -->
+        <rect x="330" y="392" width="100" height="16" rx="6" fill="var(--surface)"/>
+        <line class="trip" x1="330" y1="400" x2="430" y2="400" stroke="var(--hud)" stroke-width="3"
+              stroke-dasharray="10 8" style="animation:dash 1s linear infinite"/>
+
+        <!-- entrance zone -->
+        <g>
+          <rect class="zone z-ent anim a-fade" style="animation-delay:.2s"
+                x="300" y="250" width="160" height="120" rx="10"
+                fill="rgba(34,197,94,.16)" stroke="var(--green)" stroke-width="2"/>
+          <text class="anim a-fade" style="animation-delay:.2s" x="322" y="278" fill="#1c8a44" font-size="14" letter-spacing="1">ENTRANCE</text>
+        </g>
+        <!-- lane zones -->
+        <g>
+          <rect class="zone z2 anim a-fade" style="animation-delay:.4s" x="110" y="74" width="150" height="120" rx="10" fill="rgba(37,99,235,.10)" stroke="var(--accent)" stroke-width="2"/>
+          <text class="anim a-fade" style="animation-delay:.4s" x="132" y="100" fill="var(--accent)" font-size="14">LANE 1</text>
+          <rect class="zone z2hot anim a-fade" style="animation-delay:.55s" x="305" y="74" width="150" height="120" rx="10" fill="rgba(37,99,235,.10)" stroke="var(--accent)" stroke-width="2"/>
+          <text class="anim a-fade" style="animation-delay:.55s" x="327" y="100" fill="var(--accent)" font-size="14">LANE 2</text>
+          <rect class="zone anim a-fade" style="animation-delay:.7s" x="500" y="74" width="150" height="120" rx="10" fill="rgba(37,99,235,.10)" stroke="var(--accent)" stroke-width="2"/>
+          <text class="anim a-fade" style="animation-delay:.7s" x="522" y="100" fill="var(--accent)" font-size="14">LANE 3</text>
+        </g>
+
+        <!-- zone-highlight pulses synced to dot -->
+        <rect x="300" y="250" width="160" height="120" rx="10" fill="var(--green)" opacity="0">
+          <animate attributeName="opacity" values="0;0.28;0" dur="0.9s" begin="dotpath.begin+0.1s" fill="freeze" repeatCount="1"/>
+        </rect>
+        <rect id="lane2hot" x="305" y="74" width="150" height="120" rx="10" fill="var(--accent)" opacity="0">
+          <animate attributeName="opacity" values="0;0.30;0.18" dur="0.8s" begin="dotpath.begin+2.4s" fill="freeze" repeatCount="1"/>
+        </rect>
+
+        <!-- foot-point dot travelling (triggered when scene enters view) -->
+        <g id="dotwrap" opacity="0">
+          <circle id="dotA" r="9" fill="var(--ink)">
+            <animateMotion id="dotpath" dur="3.4s" begin="indefinite" fill="freeze" keyPoints="0;0.35;1" keyTimes="0;0.45;1" calcMode="linear"
+              path="M380 400 L380 300 L380 134"/>
+          </circle>
+          <circle id="dotB" r="20" fill="none" stroke="var(--ink)" stroke-width="1.5" opacity=".35">
+            <animateMotion id="dotpath2" dur="3.4s" begin="indefinite" fill="freeze" keyPoints="0;0.35;1" keyTimes="0;0.45;1" calcMode="linear"
+              path="M380 400 L380 300 L380 134"/>
+          </circle>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>We map the floor once</h2>
+      <p>During setup we draw the zones — the entrance and each checkout lane — so the system always
+         knows which zone a person is standing in. No follow-everywhere tracking needed.</p>
+    </div>
+  </section>
+
+  <!-- ================= 05 RE-ID ================= -->
+  <section class="scene light" data-scene="5">
+    <div class="eyebrow">05 / 08 — The match</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 430" role="img" aria-label="A face seen at entrance is matched at the till; staff are excluded">
+        <!-- left screen: entrance -->
+        <g>
+          <rect x="40" y="70" width="240" height="200" rx="14" fill="#fff" stroke="var(--line)" stroke-width="1.6"/>
+          <rect x="40" y="70" width="240" height="34" rx="14" fill="#0f1320"/>
+          <rect x="40" y="92" width="240" height="12" fill="#0f1320"/>
+          <text x="58" y="93" fill="#9fe0ff" font-size="13">ENTRANCE · 18:42</text>
+          <g transform="translate(118,128)" style="color:#cfe0ff"><use href="#face" width="86" height="86"/></g>
+        </g>
+        <!-- right screen: checkout -->
+        <g>
+          <rect x="480" y="70" width="240" height="200" rx="14" fill="#fff" stroke="var(--line)" stroke-width="1.6"/>
+          <rect x="480" y="70" width="240" height="34" rx="14" fill="#0f1320"/>
+          <rect x="480" y="92" width="240" height="12" fill="#0f1320"/>
+          <text x="498" y="93" fill="#9fe0ff" font-size="13">CHECKOUT · 18:55</text>
+          <g transform="translate(558,128)" style="color:#cfe0ff"><use href="#face" width="86" height="86"/></g>
+        </g>
+        <!-- embedding particles -->
+        <g fill="var(--hud)">
+          <circle class="anim a-fade" style="animation-delay:.3s" cx="300" cy="150" r="5"/>
+          <circle class="anim a-fade" style="animation-delay:.45s" cx="350" cy="180" r="5"/>
+          <circle class="anim a-fade" style="animation-delay:.6s" cx="400" cy="140" r="5"/>
+          <circle class="anim a-fade" style="animation-delay:.75s" cx="450" cy="172" r="5"/>
+          <circle class="anim a-fade" style="animation-delay:.9s" cx="430" cy="150" r="5"/>
+        </g>
+        <path class="anim a-fade" style="animation-delay:.3s" d="M290 160 H470" stroke="var(--hud)" stroke-width="1.5" stroke-dasharray="3 7"/>
+
+        <!-- match result -->
+        <g class="anim a-pop" style="animation-delay:1s">
+          <rect x="286" y="300" width="188" height="58" rx="14" fill="#e7f6ec" stroke="var(--green)" stroke-width="1.6"/>
+          <circle cx="318" cy="329" r="15" fill="var(--green)"/>
+          <path d="M311 329 l5 5 l9 -10" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <text x="344" y="324" fill="#1c8a44" font-size="15" font-weight="700">MATCH</text>
+          <text x="344" y="344" fill="#2c8a52" font-size="13">COSINE 0.92</text>
+        </g>
+
+        <!-- excluded staff -->
+        <g class="anim a-fade" style="animation-delay:1.2s">
+          <g transform="translate(560,300)" style="color:var(--staff)"><use href="#person" width="34" height="74"/></g>
+          <text x="600" y="330" fill="#9aa6c2" font-size="13">STAFF · ALLOWLIST</text>
+          <text x="600" y="350" fill="#c14b4b" font-size="13">✗ EXCLUDED</text>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>Did they actually reach a till?</h2>
+      <p>We don't follow shoppers around the store. We just re-check the face at the checkout — a match
+         means a confirmed shopper. Staff and people who left never count.</p>
+    </div>
+  </section>
+
+  <!-- ================= 06 LANE TIME ================= -->
+  <section class="scene light" data-scene="6">
+    <div class="eyebrow">06 / 08 — The measurement</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 420" role="img" aria-label="Live wait time measured for one checkout lane">
+        <line x1="40" y1="350" x2="520" y2="350" stroke="var(--line)" stroke-width="3"/>
+        <!-- till -->
+        <g><rect x="60" y="288" width="46" height="62" rx="6" fill="#dfeaff"/>
+           <rect x="66" y="274" width="34" height="18" rx="4" fill="#cfe0ff"/></g>
+        <!-- queue -->
+        <g style="color:#7f9bd6">
+          <use class="anim a-right o-b" style="animation-delay:.2s" href="#person" width="40" height="88" transform="translate(140,262)"/>
+          <use class="anim a-right o-b" style="animation-delay:.4s" href="#person" width="40" height="88" transform="translate(196,262)"/>
+          <use class="anim a-right o-b" style="animation-delay:.6s" href="#person" width="40" height="88" transform="translate(252,262)"/>
+          <use class="anim a-right o-b" style="animation-delay:.8s" href="#person" width="40" height="88" transform="translate(308,262)"/>
+        </g>
+        <!-- payment icons -->
+        <g class="anim a-pop" style="animation-delay:1s">
+          <rect x="150" y="232" width="34" height="22" rx="5" fill="#fff" stroke="var(--accent)" stroke-width="1.3"/>
+          <text x="158" y="248" fill="var(--accent)" font-size="12">CARD</text>
+        </g>
+        <g class="anim a-pop" style="animation-delay:1.15s">
+          <rect x="258" y="232" width="40" height="22" rx="5" fill="#fff" stroke="#e08a00" stroke-width="1.3"/>
+          <text x="266" y="248" fill="#c47600" font-size="12">CASH</text>
+          <text x="306" y="248" fill="#c47600" font-size="12">+0:40</text>
+        </g>
+
+        <!-- gauge -->
+        <g transform="translate(630,200)">
+          <circle r="92" fill="#fff" stroke="var(--line)" stroke-width="2"/>
+          <circle r="74" fill="none" stroke="#e6ecf8" stroke-width="14"/>
+          <circle class="anim g6" r="74" fill="none" stroke="var(--accent)" stroke-width="14"
+                  stroke-linecap="round" transform="rotate(-90)"
+                  pathLength="100" stroke-dasharray="100" stroke-dashoffset="40"
+                  style="animation-delay:.3s"/>
+          <text x="0" y="-6" text-anchor="middle" fill="#9aa6c2" font-size="14">WAIT</text>
+          <text x="0" y="26" text-anchor="middle" fill="var(--ink)" font-size="34" font-weight="800"
+                class="gauge6 count" data-from="0" data-to="190" data-time="1">0:00</text>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>We measure the real wait</h2>
+      <p>Per lane, we time how long people actually take from joining the line to the till — weighted
+         for cash vs card and the crowd — so the number reflects reality, not just a headcount.</p>
+    </div>
+  </section>
+
+  <!-- ================= 07 ALERT ================= -->
+  <section class="scene light" data-scene="7">
+    <div class="eyebrow">07 / 08 — The alert</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 420" role="img" aria-label="The lane crosses its threshold and alerts the manager">
+        <line x1="40" y1="350" x2="470" y2="350" stroke="var(--line)" stroke-width="3"/>
+        <g><rect x="56" y="288" width="44" height="62" rx="6" fill="#ffe2e2"/>
+           <rect x="62" y="274" width="32" height="18" rx="4" fill="#ffd0d0"/></g>
+        <!-- overloaded queue -->
+        <g style="color:#c98">
+          <g style="color:#cf8b8b">
+            <use href="#person" width="38" height="84" transform="translate(126,266)"/>
+            <use href="#person" width="38" height="84" transform="translate(170,266)"/>
+            <use href="#person" width="38" height="84" transform="translate(214,266)"/>
+            <use href="#person" width="38" height="84" transform="translate(258,266)"/>
+            <use href="#person" width="38" height="84" transform="translate(302,266)"/>
+            <use href="#person" width="38" height="84" transform="translate(346,266)"/>
+            <use href="#person" width="38" height="84" transform="translate(390,266)"/>
+            <use href="#person" width="38" height="84" transform="translate(434,266)"/>
+          </g>
+        </g>
+        <!-- red gauge over threshold -->
+        <g transform="translate(630,180)">
+          <circle r="80" fill="#fff" stroke="var(--line)" stroke-width="2"/>
+          <circle r="64" fill="none" stroke="#f3dada" stroke-width="13"/>
+          <circle class="anim g7" r="64" fill="none" stroke="var(--red)" stroke-width="13"
+                  stroke-linecap="round" transform="rotate(-90)" pathLength="100"
+                  stroke-dasharray="100" stroke-dashoffset="12"/>
+          <!-- threshold tick -->
+          <line x1="0" y1="-64" x2="0" y2="-90" stroke="#7a0010" stroke-width="3" transform="rotate(270)"/>
+          <text x="0" y="-4" text-anchor="middle" fill="#9aa6c2" font-size="13">WAIT</text>
+          <text x="0" y="24" text-anchor="middle" fill="var(--red)" font-size="30" font-weight="800">04:30</text>
+        </g>
+        <!-- alert card -->
+        <g class="anim a-buzz" style="animation-delay:.6s">
+          <rect x="250" y="60" width="300" height="120" rx="16" fill="#fff" stroke="var(--red)" stroke-width="2"/>
+          <rect x="250" y="60" width="300" height="40" rx="16" fill="var(--red)"/>
+          <rect x="250" y="84" width="300" height="16" fill="var(--red)"/>
+          <text x="276" y="86" fill="#fff" font-size="16" font-weight="700">⚠ LANE 6 OVERLOADED</text>
+          <text x="276" y="128" fill="#46506a" font-size="15">WAIT 04:30 · 9 PEOPLE</text>
+          <rect x="276" y="142" width="200" height="26" rx="8" fill="#0f1320"/>
+          <text x="292" y="160" fill="#aef0c4" font-size="13">→ OPEN ANOTHER TILL</text>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>Cross the line, ping the manager</h2>
+      <p>The instant a lane tips over its threshold — too long a wait or too many people — the floor
+         manager gets a clear instruction: open another till.</p>
+    </div>
+  </section>
+
+  <!-- ================= 08 SOLVED ================= -->
+  <section class="scene dark" data-scene="8">
+    <div class="eyebrow">08 / 08 — Solved at the source</div>
+    <div class="stage">
+      <svg viewBox="0 0 760 430" role="img" aria-label="A new till opens, the queue splits and shrinks, the next shopper walks in">
+        <line x1="40" y1="356" x2="720" y2="356" stroke="rgba(255,255,255,.35)" stroke-width="2"/>
+        <!-- doorway -->
+        <path d="M70 356 V96 H210 V356" stroke="#fff" stroke-width="3" fill="none" opacity=".9"/>
+        <text x="80" y="86" fill="#cfe2ff" font-size="14" letter-spacing="2">ENTRANCE</text>
+
+        <!-- happy customer walking IN -->
+        <g style="color:#9fe0ff">
+          <use href="#face" width="58" height="58" transform="translate(150,254)"/>
+          <use href="#person" width="44" height="96" transform="translate(156,258)"/>
+        </g>
+        <path class="anim a-fade" style="animation-delay:.2s" d="M250 300 H420" stroke="#aef0c4" stroke-width="3"
+              fill="none" marker-end="url(#fw)"/>
+        <defs><marker id="fw" markerWidth="12" markerHeight="12" refX="6" refY="6" orient="auto">
+          <path d="M0 0 L10 6 L0 12 Z" fill="#aef0c4"/></marker></defs>
+
+        <!-- two short lanes -->
+        <g style="color:#7f9bd6">
+          <!-- lane A -->
+          <rect x="470" y="300" width="40" height="56" rx="6" fill="#dfeaff"/>
+          <use class="anim a-pop o-b" style="animation-delay:.3s" href="#person" width="36" height="80" transform="translate(516,278)"/>
+          <use class="anim a-pop o-b" style="animation-delay:.45s" href="#person" width="36" height="80" transform="translate(558,278)"/>
+        </g>
+        <!-- new lane B opens -->
+        <g>
+          <rect class="anim a-pop o-c" style="animation-delay:.2s" x="630" y="300" width="40" height="56" rx="6" fill="#dfeaff"/>
+          <g style="color:#7f9bd6">
+            <use class="anim a-right o-b" style="animation-delay:.6s" href="#person" width="36" height="80" transform="translate(676,278)"/>
+            <use class="anim a-right o-b" style="animation-delay:.78s" href="#person" width="36" height="80" transform="translate(700,278)"/>
+          </g>
+          <!-- OPEN sign -->
+          <g class="anim a-pop" style="animation-delay:.35s">
+            <rect x="606" y="246" width="92" height="30" rx="8" fill="var(--green)"/>
+            <text x="624" y="266" fill="#fff" font-size="15" font-weight="700">OPEN</text>
+          </g>
+        </g>
+        <!-- calm HUD tag -->
+        <g class="anim a-pop" style="animation-delay:.9s">
+          <rect x="470" y="222" width="150" height="30" rx="8" fill="rgba(255,255,255,.12)" stroke="#aef0c4" stroke-width="1.4"/>
+          <text x="486" y="242" fill="#aef0c4" font-size="15">WAIT 01:40 ▼</text>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">
+      <h2>The line dissolves before it shows</h2>
+      <p>A lane opens, the queue rebalances, and the next shopper sees a calm checkout — walkouts drop
+         from <span style="opacity:.7">~47%</span> to about
+         <span class="num count" data-from="47" data-to="12" data-suffix="%" data-down="1">47%</span>
+         on the days that used to bleed the most revenue.</p>
+    </div>
+  </section>
+
+</main>
+
+<script>
+(function(){
+  var deck = document.getElementById('deck');
+  var scenes = Array.prototype.slice.call(document.querySelectorAll('.scene'));
+  var dots = Array.prototype.slice.call(document.querySelectorAll('.rail button'));
+  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function setActive(n){
+    dots.forEach(function(d){ d.setAttribute('aria-current', d.dataset.go===n ? 'true':'false'); });
+  }
+  dots.forEach(function(d){
+    d.addEventListener('click', function(){
+      var t = document.querySelector('.scene[data-scene="'+d.dataset.go+'"]');
+      if(t) t.scrollIntoView({behavior: reduce?'auto':'smooth'});
+    });
+  });
+
+  function fmtTime(total){            // seconds -> M:SS
+    var m = Math.floor(total/60), s = Math.round(total%60);
+    return m + ':' + (s<10?'0':'') + s;
+  }
+  function runCounts(scene){
+    var els = scene.querySelectorAll('.count:not([data-done])');
+    els.forEach(function(el){
+      el.setAttribute('data-done','1');
+      var from = parseFloat(el.dataset.from||'0');
+      var to   = parseFloat(el.dataset.to||'0');
+      var suf  = el.dataset.suffix||'';
+      var isTime = !!el.dataset.time;
+      function render(v){ el.textContent = isTime ? fmtTime(v) : (Math.round(v)+suf); }
+      if(reduce){ render(to); return; }
+      var dur = 1100, t0 = null;
+      function step(ts){
+        if(!t0) t0 = ts;
+        var p = Math.min((ts-t0)/dur, 1);
+        var e = 1-Math.pow(1-p,3);              // easeOutCubic
+        render(from + (to-from)*e);
+        if(p<1) requestAnimationFrame(step);
+      }
+      requestAnimationFrame(step);
+    });
+  }
+
+  var s4done=false;
+  function triggerScene4(){
+    if(s4done) return; s4done=true;
+    var wrap=document.getElementById('dotwrap'); if(!wrap) return;
+    wrap.setAttribute('opacity','1');
+    if(reduce){
+      ['dotA','dotB'].forEach(function(id){var c=document.getElementById(id); if(c){c.setAttribute('cx','380');c.setAttribute('cy','134');}});
+      var hot=document.getElementById('lane2hot'); if(hot) hot.setAttribute('opacity','0.22');
+      return;
+    }
+    ['dotpath','dotpath2'].forEach(function(id){var a=document.getElementById(id); try{ if(a&&a.beginElement) a.beginElement(); }catch(_){}});
+  }
+
+  var io = new IntersectionObserver(function(entries){
+    entries.forEach(function(e){
+      if(e.isIntersecting && e.intersectionRatio>=0.55){
+        e.target.classList.add('in');
+        setActive(e.target.dataset.scene);
+        runCounts(e.target);
+        if(e.target.dataset.scene==='4') triggerScene4();
+      }
+    });
+  }, {root: deck, threshold:[0.55]});
+  scenes.forEach(function(s){ io.observe(s); });
+
+  // run scene 1 immediately
+  runCounts(scenes[0]);
+})();
+</script>
+</body>
+</html>
